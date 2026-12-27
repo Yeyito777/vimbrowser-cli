@@ -39,7 +39,15 @@ coreutils timeout does not override a shorter outer tool deadline.
 
 `open-context --brief CONTEXT URL` returns only `{ok,tab}` for the exact newly
 created tab. This is opt-in to preserve existing full-state consumers and requires
-the new browser; no automatic mutation fallback is attempted.
+the new browser; no automatic mutation fallback is attempted. Ordinary `open`
+does not support `--brief`. If the reply is incomplete, check `tabs` before
+deciding whether to open another tab.
+
+Metadata commands and `screenshot --json` exit nonzero for browser errors
+(`"ok":false`) while preserving JSON error results on stdout in JSON mode.
+Malformed JSON fails without copying partial browser content to stderr.
+`screenshot --json` prints the raw JSON instead of saving a file, even if
+`--output` is also set.
 
 ## Socket resolution
 

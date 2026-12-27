@@ -53,14 +53,17 @@ def _send(args, command: str) -> str:
 
 
 def _json_response(args, command: str, *, label: str | None = None) -> dict:
-    response = _send(args, command)
-    response_label = label or command
+    return _decode_object(_send(args, command), label or command.split(" ", 1)[0])
+
+
+def _decode_object(response: str, label: str, *, note: str = "") -> dict:
+    # A partial response can contain page content, tab URLs or image data.
     try:
         value = json.loads(response)
-    except json.JSONDecodeError as exc:
-        ipc.die(f"invalid JSON response for {response_label!r}: {exc}\n{response[:4096]}")
+    except (ValueError, RecursionError):
+        ipc.die(f"invalid JSON response for {label!r} ({len(response)} characters){note}")
     if not isinstance(value, dict):
-        ipc.die(f"unexpected non-object JSON response for {response_label!r}")
+        ipc.die(f"unexpected non-object JSON response for {label!r}{note}")
     return value
 
 
@@ -76,12 +79,22 @@ def _metadata_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--pretty", action="store_true", help="Pretty-print JSON")
 
 
-def _status(args) -> dict:
-    return _json_response(args, "status")
+def _metadata(args, command: str, *, display: bool = True) -> dict:
+    payload = _json_response(args, command)
+    if payload.get("ok") is False:
+        if display:
+            _print_json(payload, pretty=args.pretty)
+            raise SystemExit(1)
+        ipc.die(f"browser reported an error during {command} lookup")
+    return payload
 
 
-def _tabs(args) -> dict:
-    return _json_response(args, "tabs")
+def _tabs(args, *, display: bool = False) -> dict:
+    payload = _metadata(args, "tabs", display=display)
+    rows = payload.get("tabs")
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        ipc.die("invalid tabs response: expected an array of tab objects")
+    return payload
 
 
 def _origin(url: str) -> str | None:
@@ -200,7 +213,7 @@ def _looks_like_tab_spec(value: str) -> bool:
 
 def _resolve_tab(args, spec: str | None) -> str:
     if not spec or spec == "@active":
-        tabid = _status(args).get("active_tabid")
+        tabid = _metadata(args, "status", display=False).get("active_tabid")
         if not tabid:
             ipc.die("no active tab")
         return str(tabid)
@@ -366,7 +379,7 @@ def cmd_protocol(argv: list[str]) -> None:
                                 description="Show IPC protocol metadata")
     _metadata_options(p)
     args = p.parse_args(argv)
-    _print_json(_json_response(args, "protocol"), pretty=args.pretty)
+    _print_json(_metadata(args, "protocol"), pretty=args.pretty)
 
 
 def cmd_version(argv: list[str]) -> None:
@@ -374,7 +387,7 @@ def cmd_version(argv: list[str]) -> None:
                                 description="Alias for 'protocol'")
     _metadata_options(p)
     args = p.parse_args(argv)
-    _print_json(_json_response(args, "version"), pretty=args.pretty)
+    _print_json(_metadata(args, "version"), pretty=args.pretty)
 
 
 def cmd_commands(argv: list[str]) -> None:
@@ -382,7 +395,7 @@ def cmd_commands(argv: list[str]) -> None:
                                 description="Show machine-readable IPC command metadata")
     _metadata_options(p)
     args = p.parse_args(argv)
-    _print_json(_json_response(args, "commands"), pretty=args.pretty)
+    _print_json(_metadata(args, "commands"), pretty=args.pretty)
 
 
 def cmd_browser_help(argv: list[str]) -> None:
@@ -397,7 +410,7 @@ def cmd_status(argv: list[str]) -> None:
                                 description="Show active browser/tab state")
     _metadata_options(p)
     args = p.parse_args(argv)
-    _print_json(_status(args), pretty=args.pretty)
+    _print_json(_metadata(args, "status"), pretty=args.pretty)
 
 
 def cmd_tabs(argv: list[str]) -> None:
@@ -406,7 +419,7 @@ def cmd_tabs(argv: list[str]) -> None:
     p.add_argument("--json", action="store_true", help="Print raw JSON")
     p.add_argument("--pretty", action="store_true", help="Pretty-print JSON")
     args = p.parse_args(argv)
-    payload = _tabs(args)
+    payload = _tabs(args, display=args.json or args.pretty)
     if args.json or args.pretty:
         _print_json(payload, pretty=args.pretty)
         return
@@ -480,18 +493,41 @@ def _open_folder_option(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _open_response(args, command: str) -> None:
+    response = _send(args, command)
+    note = ". The tab may have opened. Check tabs and do not blindly retry."
+    if not response.strip():
+        ipc.die("empty response to open" + note)
+    if args.brief or response.lstrip().startswith("{"):
+        payload = _decode_object(response, "open", note=note)
+        if payload.get("ok") is False:
+            print(response, end="")
+            raise SystemExit(1)
+        if args.brief:
+            tab = payload.get("tab")
+            if (payload.get("ok") is not True or not isinstance(tab, dict)
+                    or type(tab.get("id")) is not int or tab["id"] <= 0):
+                ipc.die("missing created tab ID in brief response" + note)
+    print(response, end="")
+
+
 def cmd_open(argv: list[str]) -> None:
     p = argparse.ArgumentParser(prog=f"{PROG} open", parents=[_parent()],
-                                description="Open a URL/search/local path in a new background tab")
+                                description="Open a URL/search/local path in a new background tab",
+                                epilog="Put options before the target. Only open-context supports --brief.")
     _open_folder_option(p)
+    p.add_argument("--brief", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("target", nargs=argparse.REMAINDER,
                    help="URL, search query, or local path")
     args = p.parse_args(argv)
+    if args.brief:
+        p.error("omit --brief for ordinary tabs. Only open-context --brief CONTEXT URL "
+                "supports a brief reply, using a separate named context")
     target = _joined_tail(args.target, "target", p)
     command = "open-background-tab"
     if args.folder is not None:
         command += f"-in-folder {args.folder}"
-    print(_send(args, f"{command} {target}"), end="")
+    _open_response(args, f"{command} {target}")
 
 
 def cmd_open_context(argv: list[str]) -> None:
@@ -517,7 +553,7 @@ def cmd_open_context(argv: list[str]) -> None:
     command = "open-background-context-tab-brief" if args.brief else "open-background-context-tab"
     if args.folder is not None:
         command += f"-in-folder {args.folder}"
-    print(_send(args, f"{command} {args.context} {target}"), end="")
+    _open_response(args, f"{command} {args.context} {target}")
 
 
 def cmd_load(argv: list[str]) -> None:
@@ -722,35 +758,43 @@ def cmd_screenshot(argv: list[str]) -> None:
     p.add_argument("tab", nargs="?", default="@active",
                    help="Stable tab ID, @active, @first, or @last (default: active)")
     p.add_argument("-o", "--output", help="Write PNG to this path")
-    p.add_argument("--json", action="store_true", help="Print raw screenshot JSON instead of decoding")
+    p.add_argument("--json", action="store_true",
+                   help="Print raw screenshot JSON instead of decoding or writing --output")
     args = p.parse_args(argv)
 
     response = _send(args, f"screenshot {_resolve_tab(args, args.tab)}")
+    payload = _decode_object(response, "screenshot")
     if args.json:
         print(response, end="" if response.endswith("\n") else "\n")
+        if payload.get("ok") is False:
+            raise SystemExit(1)
         return
+    if payload.get("ok") is False:
+        ipc.die("browser reported a screenshot error: " + json.dumps(payload.get("error")))
 
     try:
-        payload = json.loads(response)
         image = base64.b64decode(payload["data"], validate=True)
-    except Exception as exc:  # noqa: BLE001 - surface malformed protocol response.
-        ipc.die(f"invalid screenshot response: {exc}\n{response[:4096]}")
+    except (KeyError, TypeError, ValueError):
+        ipc.die("invalid screenshot response: expected base64 image data")
 
-    if args.output:
-        out = Path(args.output).expanduser()
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_bytes(image)
+    if args.output or sys.stdout.isatty():
+        try:
+            if args.output:
+                out = Path(args.output).expanduser()
+                out.parent.mkdir(parents=True, exist_ok=True)
+            else:
+                tabid = payload.get("tabid", "tab")
+                out = Path(tempfile.gettempdir()) / f"vimbrowser-screenshot-{tabid}.png"
+            out.write_bytes(image)
+        except (OSError, RuntimeError) as exc:
+            ipc.die(f"cannot save screenshot: {exc}")
+        if not args.output:
+            print(out)
+            return
         meta = {key: value for key, value in payload.items() if key != "data"}
         meta["path"] = str(out)
         meta["bytes"] = len(image)
         _print_json(meta)
-        return
-
-    if sys.stdout.isatty():
-        tabid = payload.get("tabid", "tab")
-        out = Path(tempfile.gettempdir()) / f"vimbrowser-screenshot-{tabid}.png"
-        out.write_bytes(image)
-        print(out)
         return
 
     sys.stdout.buffer.write(image)
@@ -765,7 +809,7 @@ def cmd_frame_tree(argv: list[str]) -> None:
                    help="Stable tab ID, @active, @first, or @last")
     _metadata_options(p)
     args = p.parse_args(argv)
-    payload = _json_response(args, f"frame-tree {_resolve_tab(args, args.tab)}")
+    payload = _metadata(args, f"frame-tree {_resolve_tab(args, args.tab)}")
     _print_json(payload, pretty=args.pretty)
 
 

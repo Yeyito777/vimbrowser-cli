@@ -199,6 +199,13 @@ class CliExitTests(unittest.TestCase):
 
 
 class FolderOpenTests(unittest.TestCase):
+    def test_open_explains_brief_without_opening_a_tab(self) -> None:
+        result = subprocess.run(
+            [str(CLI), "open", "--socket", "/nonexistent/ipc.sock",
+             "--brief", "about:blank"], capture_output=True, text=True, timeout=2)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("open-context --brief CONTEXT", result.stderr)
+
     def test_targeted_opens_use_one_background_command(self) -> None:
         cases = (
             (["open", "--folder", "42", "https://example.com/path?q=1"],
@@ -259,6 +266,73 @@ class FolderOpenTests(unittest.TestCase):
                 self.assertIn(response.decode().strip(), result.stderr)
                 self.assertEqual(server.command,
                                  b"open-background-tab-in-folder 42 about:blank\n")
+
+
+class ReplyTests(unittest.TestCase):
+    def reply(self, response: bytes, command: str, *args: str):
+        with tempfile.TemporaryDirectory() as tmp:
+            with OneShotServer(Path(tmp), response) as server:
+                return subprocess.run(
+                    [str(CLI), command, "--socket", str(server.path), *args],
+                    capture_output=True, text=True, timeout=2)
+
+    def test_structured_failures_are_nonzero_and_stay_json(self):
+        response = b'{"ok":false,"error":{"code":"fixture"}}\n'
+        for args in (("frame-tree", "7"), ("tabs", "--json"), ("status",),
+                     ("screenshot", "7", "--json"), ("open-context", "--brief", "work", "about:blank")):
+            with self.subTest(args=args):
+                result = self.reply(response, *args)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(json.loads(result.stdout), json.loads(response))
+
+    def test_bad_tabs_reply_does_not_mean_no_tabs(self):
+        for response in (b'{"ok":false}', b'{}', b'{"tabs":null}', b'{"tabs":[null]}'):
+            with self.subTest(response=response):
+                result = self.reply(response, "tabs")
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertNotIn("No tabs", result.stdout)
+                self.assertNotIn("Traceback", result.stderr)
+        result = self.reply(b'{"tabs":[]}', "tabs")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "No tabs\n")
+
+    def test_incomplete_json_is_not_printed(self):
+        for args in (("tabs", "--json"), ("screenshot", "7", "--json"), ("screenshot", "7")):
+            with self.subTest(args=args):
+                result = self.reply(b'{"data":"PRIVATE', *args)
+                self.assertEqual(result.returncode, 1)
+                self.assertNotIn("PRIVATE", result.stdout + result.stderr)
+                self.assertIn("invalid JSON", result.stderr)
+
+    def test_missing_open_confirmation_warns_about_the_outcome(self):
+        for args, response in ((("open", "about:blank"), b""),
+                               (("open-context", "--brief", "work", "about:blank"), b'{"ok":true}'),
+                               (("open-context", "--brief", "work", "about:blank"), b'{"tab":')):
+            with self.subTest(args=args, response=response):
+                result = self.reply(response, *args)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("do not blindly retry", result.stderr)
+                self.assertEqual(result.stdout, "")
+
+    def test_screenshot_output_failure_has_no_traceback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.reply(b'{"data":"YWJj"}', "screenshot", "7", "-o", tmp)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("screenshot", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_screenshot_success_retains_all_output_modes(self):
+        response = b'{"data":"YWJj","tabid":7}\n'
+        self.assertEqual(self.reply(response, "screenshot", "7").stdout, "abc")
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "new" / "file.png"
+            raw = self.reply(response, "screenshot", "7", "--json", "-o", str(output))
+            self.assertEqual(raw.stdout, response.decode())
+            self.assertFalse(output.exists())
+            saved = self.reply(response, "screenshot", "7", "-o", str(output))
+            self.assertEqual(saved.returncode, 0, saved.stderr)
+            self.assertEqual(output.read_bytes(), b"abc")
+            self.assertEqual(json.loads(saved.stdout), {"path": str(output), "bytes": 3, "tabid": 7})
 
 
 class StdinPayloadTests(unittest.TestCase):

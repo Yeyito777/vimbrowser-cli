@@ -618,12 +618,20 @@ class UploadFileTests(unittest.TestCase):
             (["ph1_0123456789abcdef0123456789abcdef", "steps"], '[{"type":"jump","x":0,"y":0}]', "type move|down|up"),
             (["eh1_not-a-region-handle", "click", "--at", "1,1"], None, "handle is malformed"),
             (["ph1_0123456789abcdef0123456789abcdef", "click"], None, "click needs --at"),
-            (["ph1_0123456789abcdef0123456789abcdef", "click", "--at", "-4,2"], None, "non-negative"),
+            (["ph1_0123456789abcdef0123456789abcdef", "click", "--at=-4,2"], None, "non-negative"),
         ):
             bad = subprocess.run([str(CLI), "pointer", "7", *args, "--socket", "/nonexistent"],
                                  input=stdin, capture_output=True, text=True, timeout=5)
             self.assertEqual(bad.returncode, 2, args)
             self.assertIn(needle, bad.stderr)
+
+    def test_separate_negative_point_is_rejected_before_ipc(self) -> None:
+        # Older argparse treats "-4,2" as another option. The equals form
+        # above always exercises the point validator itself.
+        bad = self.run_cli("pointer", "7", "ph1_0123456789abcdef0123456789abcdef",
+                           "click", "--at", "-4,2", "--socket", "/nonexistent")
+        self.assertEqual(bad.returncode, 2)
+        self.assertRegex(bad.stderr, "non-negative|argument --at: expected one argument")
 
     def test_pointer_refusal_is_nonzero_with_progress(self) -> None:
         response = (b'{"ok":false,"error":{"code":"target_obscured","message":"m"},'

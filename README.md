@@ -32,8 +32,11 @@ read-only metadata fallback but cannot provide this independent queue evidence.
 A client disconnect before dispatch can skip a queued command; after dispatch,
 closure/timeouts are not rollback. **Never blindly retry a mutation.**
 
-CLI `--timeout` is a total deadline in **seconds**, including partial reads.
-Transport errors distinguish connect/not-sent from send/receive/outcome-unknown.
+CLI `--timeout` sets a deadline in **seconds** for each IPC request, including
+connection, send and all partial reads. A tab alias lookup and the subsequent
+command each have their own budget. Transport errors distinguish a request
+that never went out from an uncertain outcome after sending started. Timeouts
+report the configured deadline and the number of bytes received.
 Check the outer tool's schema separately: `timeout_seconds` is seconds. An inner
 coreutils timeout does not override a shorter outer tool deadline.
 

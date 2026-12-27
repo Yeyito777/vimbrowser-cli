@@ -27,6 +27,13 @@ MAX_JS_BYTES = 1024 * 1024
 MAX_NETWORK_EXECUTE_PAYLOAD_BYTES = 700 * 1024
 
 
+def _timeout(value: str) -> float:
+    seconds = float(value)
+    if not ipc.valid_timeout(seconds):
+        raise argparse.ArgumentTypeError("expected a positive number of seconds within the socket timeout range")
+    return seconds
+
+
 def _parent(default_timeout: float = 10.0) -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(add_help=False)
     p.add_argument("--socket", default=None,
@@ -34,8 +41,8 @@ def _parent(default_timeout: float = 10.0) -> argparse.ArgumentParser:
     p.add_argument("--profile-dir", default=None,
                    help="Profile directory; uses DIR/ipc.sock")
     p.add_argument(
-        "--timeout", type=float, default=default_timeout,
-        help=f"IPC timeout in seconds (default: {default_timeout:g})",
+        "--timeout", type=_timeout, default=default_timeout,
+        help=f"Total timeout per IPC request in seconds (default: {default_timeout:g})",
     )
     return p
 
@@ -163,28 +170,38 @@ def cmd_diagnose(argv: list[str]) -> None:
                 raise ValueError("non-object response")
             return {"responsive": True, "elapsed_ms": round((time.monotonic()-began)*1000), "data": value}
         except ipc.IpcError as exc:
-            return {"responsive": False, "phase": exc.phase, "outcome": exc.outcome,
-                    "received_bytes": exc.received_bytes}
-        except (ValueError, json.JSONDecodeError):
+            failed = {"responsive": False, "phase": exc.phase, "outcome": exc.outcome,
+                      "received_bytes": exc.received_bytes}
+            if command.startswith("diagnose-tab ") and str(exc).startswith("ERR "):
+                failed["rejected"] = True
+            return failed
+        except (ValueError, RecursionError):
             return {"responsive": False, "phase": "protocol", "outcome": "unknown"}
 
     result["daemon_socket"] = probe("health", path + ".health")
     target = probe(f"diagnose-tab {args.tab}", path)
     # Old browsers explicitly rejecting the read-only command get a read-only
     # fallback. Never retry on timeout, and never fallback from a mutation.
-    if not target["responsive"] and target.get("phase") == "protocol":
+    if target.pop("rejected", False):
         legacy = probe("tabs", path)
         if legacy["responsive"]:
             payload = legacy["data"]
-            target = {**legacy, "data": {"tab": next((t for t in payload.get("tabs", [])
-                if t.get("id") == args.tab), None), "legacy_metadata": True}}
+            rows = payload.get("tabs")
+            if (payload.get("ok") is not False and "error" not in payload
+                    and isinstance(rows, list) and all(isinstance(row, dict) for row in rows)):
+                tab = next((row for row in rows if row.get("id") == args.tab), None)
+                target = {**legacy, "data": {"tab": tab, "legacy_metadata": True}}
     result["ui_queue"] = {k: v for k, v in target.items() if k != "data"}
     if target["responsive"]:
         data = target["data"]
-        tab = data.get("tab")
+        tab = data.get("tab") if isinstance(data.get("tab"), dict) else None
+        missing = (data.get("exists") is False or
+                   ("tab" in data and data["tab"] is None and "error" not in data
+                    and (data.get("ok") is True or data.get("legacy_metadata") is True)))
         result["build"] = {k: data.get(k, "unknown") for k in ("shell_build", "control_backend_build")}
         result["target"] = ({k: tab.get(k) for k in
-            ("id", "active", "loading", "activity_remaining_ms")} if tab else {"id": args.tab, "exists": False})
+            ("id", "active", "loading", "activity_remaining_ms")} if tab else
+            {"id": args.tab, "exists": False if missing else "unknown"})
         result["target"].update({k: data.get(k, "unknown") for k in ("browser_present", "main_frame_valid")})
         # A lazy-restored tab exists even when it has no browser/main frame yet.
         # Only native found-target metadata establishes existence here; legacy

@@ -6,8 +6,8 @@ import os
 from pathlib import Path
 import socket
 import sys
+from threading import TIMEOUT_MAX
 import time
-import math
 
 
 class IpcError(RuntimeError):
@@ -66,16 +66,22 @@ def socket_path(*, socket_override: str | None = None,
     return _candidate_socket_paths()[0]
 
 
+def valid_timeout(timeout: float) -> bool:
+    return 0 < timeout <= TIMEOUT_MAX
+
+
 def send_bytes(command: str, *, socket_override: str | None = None,
                profile_dir: str | None = None, timeout: float = 10.0) -> bytes:
     """Send one command line and preserve the full response bytes."""
     path = socket_path(socket_override=socket_override, profile_dir=profile_dir)
     path_text = str(path)
     if len(path_text.encode()) >= 108:
-        raise IpcError(f"socket path too long for AF_UNIX: {path_text}")
+        raise IpcError(f"socket path too long for AF_UNIX: {path_text}",
+                       phase="validation", outcome="not_sent")
 
-    if not math.isfinite(timeout) or timeout <= 0:
-        raise IpcError("timeout must be a finite positive number", phase="validation", outcome="not_sent")
+    if not valid_timeout(timeout):
+        raise IpcError(f"timeout must be positive and at most {TIMEOUT_MAX:g} seconds",
+                       phase="validation", outcome="not_sent")
     phase = "connect"
     received = 0
     deadline = time.monotonic() + timeout
@@ -83,9 +89,13 @@ def send_bytes(command: str, *, socket_override: str | None = None,
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
             sock.settimeout(timeout)
             sock.connect(path_text)
+            request = (command.rstrip("\n") + "\n").encode("utf-8")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("deadline exceeded before send")
+            sock.settimeout(remaining)
             phase = "send"
-            sock.settimeout(max(.001, deadline - time.monotonic()))
-            sock.sendall((command.rstrip("\n") + "\n").encode("utf-8"))
+            sock.sendall(request)
             phase = "receive"
             chunks: list[bytes] = []
             while True:
@@ -103,7 +113,10 @@ def send_bytes(command: str, *, socket_override: str | None = None,
         note = "request not sent" if outcome == "not_sent" else (
             "operation may still be queued/running or completed; disconnect is not rollback; "
             "do not blindly retry mutations; use diagnose")
-        raise IpcError(f"IPC {phase} failed: {exc}; {note}",
+        detail = str(exc)
+        if isinstance(exc, TimeoutError):
+            detail += f" (timeout {timeout:g}s, received {received} bytes)"
+        raise IpcError(f"IPC {phase} failed: {detail}; {note}",
                        phase=phase, outcome=outcome, received_bytes=received) from exc
 
     return b"".join(chunks)

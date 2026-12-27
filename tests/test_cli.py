@@ -859,6 +859,18 @@ class FrameInspectionTests(unittest.TestCase):
                 self.assertEqual(server.command, (expected + "\n").encode())
                 self.assertEqual(result.stdout, "ok\n")
 
+    def test_options_between_positional_tab_and_frame(self) -> None:
+        for command, expected in (("frame-js", b"frame-js-base64 7 frame-A MQ==\n"),
+                                  ("frame-text", b"frame-text 7 frame-A\n"),
+                                  ("frame-html", b"frame-html 7 frame-A\n")):
+            with self.subTest(command=command), tempfile.TemporaryDirectory() as tmp:
+                with OneShotServer(Path(tmp), b"ok\n") as server:
+                    result = subprocess.run(
+                        [str(CLI), command, "7", "--socket", str(server.path), "frame-A"],
+                        input=b"1", capture_output=True, timeout=2)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(server.command, expected)
+
     def test_one_frame_is_required_before_ipc(self) -> None:
         for args in ((), ("frame-A", "--frame", "frame-B"),
                      ("--frame", "frame-A", "--frame", "frame-B"), ("--frame", "")):

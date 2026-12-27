@@ -836,10 +836,10 @@ def _parse_frame_target(p: argparse.ArgumentParser, argv: list[str], *, javascri
     p.add_argument("--frame", dest="named_frames", action="append", metavar="FRAME",
                    help="Specify the frame ID instead of the positional frame")
     if javascript:
-        args, extras = p.parse_known_args(argv)
+        args, extras = p.parse_known_intermixed_args(argv)
         _reject_inline_payload(p, extras, "JavaScript")
     else:
-        args = p.parse_args(argv)
+        args = p.parse_intermixed_args(argv)
     if args.named_frames:
         if args.frame is not None or len(args.named_frames) != 1:
             p.error("specify exactly one frame, either FRAME or --frame FRAME")

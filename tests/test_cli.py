@@ -356,6 +356,15 @@ class StdinPayloadTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 2)
                 self.assertIn(message, result.stderr)
 
+    def test_invalid_js_stdin_fails_before_tab_lookup(self) -> None:
+        for args in (("js", "@active"), ("frame-js", "@last", "frame-A")):
+            for source, error in (("", "required on stdin"), ("x" * (1024**2 + 1), "exceeds")):
+                with self.subTest(args=args, error=error):
+                    result = self.run_cli(*args, "--socket", "/nonexistent/ipc.sock",
+                                          input_text=source)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn(error, result.stderr)
+
     def test_raw_rejects_multiple_lines_without_trimming(self) -> None:
         result = self.run_cli("raw", input_text="status\n")
         self.assertEqual(result.returncode, 2)
@@ -753,6 +762,39 @@ class UploadFileTests(unittest.TestCase):
 
 
 class FrameInspectionTests(unittest.TestCase):
+    def test_named_frame_sends_same_exact_command(self) -> None:
+        source = "  'héllo'\n"
+        encoded = base64.b64encode(source.encode()).decode()
+        for command, expected in (("frame-js", f"frame-js-base64 7 frame-A {encoded}"),
+                                  ("frame-text", "frame-text 7 frame-A"),
+                                  ("frame-html", "frame-html 7 frame-A")):
+            with self.subTest(command=command), tempfile.TemporaryDirectory() as tmp:
+                with OneShotServer(Path(tmp), b"ok\n") as server:
+                    result = subprocess.run(
+                        [str(CLI), command, "7", "--frame", "frame-A", "--socket", str(server.path)],
+                        input=source, capture_output=True, text=True, timeout=2)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(server.command, (expected + "\n").encode())
+                self.assertEqual(result.stdout, "ok\n")
+
+    def test_one_frame_is_required_before_ipc(self) -> None:
+        for args in ((), ("frame-A", "--frame", "frame-B"),
+                     ("--frame", "frame-A", "--frame", "frame-B"), ("--frame", "")):
+            with self.subTest(args=args):
+                result = self.run_cli("frame-text", "7", *args, "--socket", "/nonexistent/ipc.sock")
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("frame", result.stderr)
+
+    def test_json_flag_on_json_metadata_commands(self) -> None:
+        for command in ("frame-tree", "status", "commands", "protocol", "version"):
+            args = ["7"] if command == "frame-tree" else []
+            with self.subTest(command=command), tempfile.TemporaryDirectory() as tmp:
+                with OneShotServer(Path(tmp), b'{"ok":true}\n') as server:
+                    result = self.run_cli(command, *args, "--json", "--socket", str(server.path))
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(server.command, (" ".join([command, *args]) + "\n").encode())
+                self.assertEqual(json.loads(result.stdout), {"ok": True})
+
     def run_cli(self, *args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             [str(CLI), *args], capture_output=True, text=True, timeout=2,

@@ -92,6 +92,7 @@ vimbrowser-cli activity 3 300000   # extend background rendering for a long auth
 vimbrowser-cli activity 3 0        # release when finished
 vimbrowser-cli frame-tree @active --pretty
 vimbrowser-cli frame-text @active FRAME_ID
+vimbrowser-cli frame-text @active --frame FRAME_ID
 printf '%s' 'document.title' | vimbrowser-cli frame-js @active FRAME_ID
 vimbrowser-cli inspect-controls @active --frame FRAME_ID --role button --name-exact Browse --require-one --pretty
 vimbrowser-cli activate-control @active eh1_INSPECTED_TARGET
@@ -243,7 +244,9 @@ then clicks the intended control. Use `upload-file-status` to inspect it and
 ### Exact cross-origin frame controls
 
 `frame-tree TAB` exposes the current primary frame hierarchy using opaque CEF
-frame IDs. `frame-html`, `frame-text`, and `frame-js` address one exact frame, so
+frame IDs. Like `status`, `commands`, `protocol`, and `version`, it prints JSON
+by default and accepts `--json` or `--pretty`. Pass exactly one frame ID as
+`TAB FRAME_ID` or `TAB --frame FRAME_ID` to `frame-html`, `frame-text`, or `frame-js`, so
 an agent can inspect an embedded cross-origin picker without violating the
 page's same-origin boundary or guessing from a screenshot.
 

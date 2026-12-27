@@ -71,6 +71,11 @@ def _print_json(value, *, pretty: bool = False) -> None:
         print(json.dumps(value, separators=(",", ":"), ensure_ascii=False))
 
 
+def _metadata_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--json", action="store_true", help="Print JSON (default)")
+    parser.add_argument("--pretty", action="store_true", help="Pretty-print JSON")
+
+
 def _status(args) -> dict:
     return _json_response(args, "status")
 
@@ -234,8 +239,10 @@ def _joined_tail(parts: list[str], what: str, parser: argparse.ArgumentParser) -
 
 
 def _stdin_payload(parser: argparse.ArgumentParser, what: str,
-                   *, one_line: bool = False) -> str:
-    data = sys.stdin.buffer.read()
+                   *, one_line: bool = False, max_bytes: int | None = None) -> str:
+    data = sys.stdin.buffer.read(-1 if max_bytes is None else max_bytes + 1)
+    if max_bytes is not None and len(data) > max_bytes:
+        parser.error(f"{what} on stdin exceeds the {max_bytes}-byte limit")
     if not data:
         parser.error(f"{what} is required on stdin")
     try:
@@ -248,11 +255,8 @@ def _stdin_payload(parser: argparse.ArgumentParser, what: str,
 
 
 def _encoded_javascript(parser: argparse.ArgumentParser) -> str:
-    source = _stdin_payload(parser, "JavaScript")
-    encoded = source.encode("utf-8")
-    if len(encoded) > MAX_JS_BYTES:
-        parser.error(f"JavaScript on stdin exceeds the {MAX_JS_BYTES}-byte limit")
-    return base64.b64encode(encoded).decode("ascii")
+    source = _stdin_payload(parser, "JavaScript", max_bytes=MAX_JS_BYTES)
+    return base64.b64encode(source.encode("utf-8")).decode("ascii")
 
 
 def _reject_inline_payload(parser: argparse.ArgumentParser, extras: list[str],
@@ -360,7 +364,7 @@ def _upload_ipc_command(tabid: str, target: dict, paths: list[str]) -> str:
 def cmd_protocol(argv: list[str]) -> None:
     p = argparse.ArgumentParser(prog=f"{PROG} protocol", parents=[_parent()],
                                 description="Show IPC protocol metadata")
-    p.add_argument("--pretty", action="store_true", help="Pretty-print JSON")
+    _metadata_options(p)
     args = p.parse_args(argv)
     _print_json(_json_response(args, "protocol"), pretty=args.pretty)
 
@@ -368,7 +372,7 @@ def cmd_protocol(argv: list[str]) -> None:
 def cmd_version(argv: list[str]) -> None:
     p = argparse.ArgumentParser(prog=f"{PROG} version", parents=[_parent()],
                                 description="Alias for 'protocol'")
-    p.add_argument("--pretty", action="store_true", help="Pretty-print JSON")
+    _metadata_options(p)
     args = p.parse_args(argv)
     _print_json(_json_response(args, "version"), pretty=args.pretty)
 
@@ -376,7 +380,7 @@ def cmd_version(argv: list[str]) -> None:
 def cmd_commands(argv: list[str]) -> None:
     p = argparse.ArgumentParser(prog=f"{PROG} commands", parents=[_parent()],
                                 description="Show machine-readable IPC command metadata")
-    p.add_argument("--pretty", action="store_true", help="Pretty-print JSON")
+    _metadata_options(p)
     args = p.parse_args(argv)
     _print_json(_json_response(args, "commands"), pretty=args.pretty)
 
@@ -391,7 +395,7 @@ def cmd_browser_help(argv: list[str]) -> None:
 def cmd_status(argv: list[str]) -> None:
     p = argparse.ArgumentParser(prog=f"{PROG} status", parents=[_parent()],
                                 description="Show active browser/tab state")
-    p.add_argument("--pretty", action="store_true", help="Pretty-print JSON")
+    _metadata_options(p)
     args = p.parse_args(argv)
     _print_json(_status(args), pretty=args.pretty)
 
@@ -665,8 +669,9 @@ def cmd_js(argv: list[str]) -> None:
         extras.insert(0, args.tab)
         args.tab = None
     _reject_inline_payload(p, extras, "JavaScript")
-    tab = _resolve_tab(args, _require_tab(p, args.tab))
-    print(_send(args, f"js-base64 {tab} {_encoded_javascript(p)}"), end="")
+    spec = _require_tab(p, args.tab)
+    encoded = _encoded_javascript(p)
+    print(_send(args, f"js-base64 {_resolve_tab(args, spec)} {encoded}"), end="")
 
 
 def cmd_js_file(argv: list[str]) -> None:
@@ -758,19 +763,36 @@ def cmd_frame_tree(argv: list[str]) -> None:
     )
     p.add_argument("tab", nargs="?", default="@active",
                    help="Stable tab ID, @active, @first, or @last")
-    p.add_argument("--pretty", action="store_true", help="Pretty-print JSON")
+    _metadata_options(p)
     args = p.parse_args(argv)
     payload = _json_response(args, f"frame-tree {_resolve_tab(args, args.tab)}")
     _print_json(payload, pretty=args.pretty)
+
+
+def _parse_frame_target(p: argparse.ArgumentParser, argv: list[str], *, javascript=False):
+    p.add_argument("tab", help="Stable tab ID, @active, @first, or @last")
+    p.add_argument("frame", nargs="?", help="Opaque frame ID returned by frame-tree")
+    p.add_argument("--frame", dest="named_frames", action="append", metavar="FRAME",
+                   help="Specify the frame ID instead of the positional frame")
+    if javascript:
+        args, extras = p.parse_known_args(argv)
+        _reject_inline_payload(p, extras, "JavaScript")
+    else:
+        args = p.parse_args(argv)
+    if args.named_frames:
+        if args.frame is not None or len(args.named_frames) != 1:
+            p.error("specify exactly one frame, either FRAME or --frame FRAME")
+        args.frame = args.named_frames[0]
+    if not args.frame:
+        p.error("a frame ID from frame-tree is required (FRAME or --frame FRAME)")
+    return args
 
 
 def _frame_document_command(argv: list[str], *, name: str, ipc_name: str,
                             description: str) -> None:
     p = argparse.ArgumentParser(prog=f"{PROG} {name}", parents=[_parent()],
                                 description=description)
-    p.add_argument("tab", help="Stable tab ID, @active, @first, or @last")
-    p.add_argument("frame", help="Opaque frame ID returned by frame-tree")
-    args = p.parse_args(argv)
+    args = _parse_frame_target(p, argv)
     print(_send(args, f"{ipc_name} {_resolve_tab(args, args.tab)} {args.frame}"), end="")
 
 
@@ -790,13 +812,11 @@ def cmd_frame_js(argv: list[str]) -> None:
         description="Evaluate exact JavaScript from stdin in one current frame",
         epilog="JavaScript is required on stdin; inline payload is not accepted.",
     )
-    p.add_argument("tab", help="Stable tab ID, @active, @first, or @last")
-    p.add_argument("frame", help="Opaque frame ID returned by frame-tree")
-    args, extras = p.parse_known_args(argv)
-    _reject_inline_payload(p, extras, "JavaScript")
+    args = _parse_frame_target(p, argv, javascript=True)
+    encoded = _encoded_javascript(p)
     print(_send(
         args,
-        f"frame-js-base64 {_resolve_tab(args, args.tab)} {args.frame} {_encoded_javascript(p)}",
+        f"frame-js-base64 {_resolve_tab(args, args.tab)} {args.frame} {encoded}",
     ), end="")
 
 
